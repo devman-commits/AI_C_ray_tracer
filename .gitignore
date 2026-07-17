@@ -1,0 +1,20 @@
+# Build artifacts
+build/
+c_ray_tracer
+
+# Logs / transient text
+*.log
+test_redir.txt
+
+# Syllabus PDF (not bundled in repo)
+Hybrid_SDF_Engine_Syllabus*.pdf
+
+# Driver / large binary bundles
+Drivers/
+
+# Local tooling / diagnostics
+.claude/
+_diag_frames/
+
+# Text dump of the syllabus (keep repo to source + outputs only)
+syllabus.txt

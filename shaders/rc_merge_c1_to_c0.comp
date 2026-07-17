@@ -1,0 +1,184 @@
+#version 320 es
+/* rc_merge_c1_to_c0.comp — Merge C1 (8 rays) into C0 (4
+ * rays), integrating the finer cascade's radiance into the coarser,
+ * coarser-interval [8.0, 16.0]. One invocation per probe.
+ * Dispatch as (1, 1, 128) workgroups of 256 threads each.
+ *
+ * Angular filter width = 2*(PI / N_coarser) (anti-seam, 11.5). SDF
+ * visibility test along each merge segment prevents light leaking
+ * through thin geometry.
+ */
+precision highp float;
+precision highp int;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+/* Finer cascade (readonly) at binding 3. */
+layout(std430, binding = 3) readonly buffer CascadeFine {
+    float fine_r[];
+    float fine_g[];
+    float fine_b[];
+    float fine_hit_t[];
+} cascade_fine;
+
+/* Coarser cascade (writeonly) at binding 2. */
+layout(std430, binding = 2) writeonly buffer CascadeCoarse {
+    float coarse_r[];
+    float coarse_g[];
+    float coarse_b[];
+    float coarse_hit_t[];
+} cascade_coarse;
+
+/* Probe metadata: position + normal + validity. */
+layout(std430, binding = 6) readonly buffer ProbeMetaSSBO {
+    float probe_pos_x[];
+    float probe_pos_y[];
+    float probe_pos_z[];
+    float probe_nrm_x[];
+    float probe_nrm_y[];
+    float probe_nrm_z[];
+    float probe_valid[];
+} probe_meta;
+
+/* Scene SSBO (needed for the SDF visibility test). */
+layout(std430, binding = 1) readonly buffer SceneSpheres {
+    float sphere_cx[];
+    float sphere_cy[];
+    float sphere_cz[];
+    float sphere_r[];
+    uint sphere_material[];
+    uint sphere_count;
+} scene;
+
+uniform int u_max_steps;
+
+const float PI = 3.141592653589793;
+const float EPSILON = 0.0005;
+
+/* ── SDF primitives (must match the probe + main shaders) ── */
+float sd_sphere(vec3 p, vec3 c, float r) { return length(p - c) - r; }
+float sd_box(vec3 p, vec3 c, vec3 he) {
+    vec3 q = abs(p - c) - he;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+float sd_cornell_walls(vec3 p) {
+    vec3 he = vec3(4.0, 2.5, 4.0);
+    vec3 q = abs(p) - he;
+    return -(length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0));
+}
+float smin(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+float sd_cone_simple(vec3 p) {
+    vec3 c = vec3(1.5, -2.0, 0.0);
+    float h = 1.5, r1 = 0.5, r2 = 0.0;
+    vec2 q = vec2(length(p.xz - c.xz), p.y - c.y);
+    vec2 k1 = vec2(r2, h);
+    vec2 k2 = vec2(r2 - r1, 2.0 * h);
+    vec2 ca = vec2(q.x - min(q.x, (q.y < 0.0) ? r1 : r2), abs(q.y) - h);
+    vec2 cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);
+    float s = (cb.x < 0.0 && ca.y < 0.0) ? -1.0 : 1.0;
+    return s * sqrt(min(dot(ca, ca), dot(cb, cb)));
+}
+float map_scene(vec3 p) {
+    float walls = sd_cornell_walls(p);
+    float cube = sd_box(p, vec3(-1.5, -1.5, 0.0), vec3(0.7, 0.7, 0.7));
+    float sphere = sd_sphere(p, vec3(-1.5, -1.5, 0.0), 0.85);
+    float blended = smin(cube, sphere, 0.15);
+    float cone = sd_cone_simple(p);
+    return min(min(walls, blended), cone);
+}
+
+void build_basis(vec3 n, out vec3 t, out vec3 b) {
+    if (n.z < -0.999999) {
+        t = vec3(0.0, -1.0, 0.0);
+        b = vec3(-1.0, 0.0, 0.0);
+    } else {
+        float a = 1.0 / (1.0 + n.z);
+        float b_ = -n.y * a;
+        t = vec3(1.0 + n.z * b_ * b_, n.x * b_, n.x * n.y * b_);
+        b = vec3(n.x * b_, 1.0 + n.y * b_ * b_, n.y * n.z * b_);
+    }
+}
+vec3 hemisphere_dir_cos(vec2 s, vec3 t, vec3 b, vec3 n) {
+    float phi = 2.0 * PI * s.x;
+    float cos_theta = sqrt(1.0 - s.y);
+    float sin_theta = sqrt(s.y);
+    return t * (cos(phi) * sin_theta) + b * (sin(phi) * sin_theta) + n * cos_theta;
+}
+vec2 halton2_3(uint index) {
+    float a = 0.0; float b = 0.0;
+    float f1 = 0.5; float f2 = 1.0 / 3.0;
+    uint i = index;
+    while (i > 0u) { a += f1 * float(i & 1u); i >>= 1u; f1 *= 0.5; }
+    i = index;
+    while (i > 0u) { uint m = i % 3u; b += f2 * float(m); i = i / 3u; f2 *= 1.0 / 3.0; }
+    return vec2(a, b);
+}
+vec3 cascade_dir(uint r, vec3 t, vec3 b, vec3 n) {
+    vec2 s = halton2_3(r + 1u);
+    return hemisphere_dir_cos(s, t, b, n);
+}
+
+/* SDF visibility test: march from a to b, return 0.0 if any sample has
+ * SDF < 0 (occluded), 1.0 if clear (light-leak defense, 11.5). */
+float visibility_test(vec3 a, vec3 b) {
+    vec3 delta = b - a;
+    float dist = length(delta);
+    vec3 dir = delta / max(dist, 0.001);
+    for (int i = 1; i < 8; i++) {
+        float t = float(i) / 8.0 * dist;
+        vec3 p = a + dir * t;
+        if (map_scene(p) < 0.0) return 0.0;
+    }
+    return 1.0;
+}
+
+void main() {
+    uint probe_id = gl_GlobalInvocationID.x;
+    if (probe_id >= 2048u) return;
+    if (probe_meta.probe_valid[probe_id] < 0.5) return;
+    vec3 probe_pos = vec3(probe_meta.probe_pos_x[probe_id],
+                          probe_meta.probe_pos_y[probe_id],
+                          probe_meta.probe_pos_z[probe_id]);
+    vec3 probe_nrm = vec3(probe_meta.probe_nrm_x[probe_id],
+                          probe_meta.probe_nrm_y[probe_id],
+                          probe_meta.probe_nrm_z[probe_id]);
+    vec3 t, b;
+    build_basis(probe_nrm, t, b);
+
+    /* Angular filter sigma: 2*sigma = 2*(PI / N_coarser) -> anti-seam. */
+    float sigma = PI / float(4);
+    float inv2sig2 = 1.0 / (2.0 * sigma * sigma);
+    /* Representative distance used for the visibility segment: midpoint
+     * of the coarser cascade's interval. */
+    float vis_dist = 12.0;
+
+    for (int rc = 0; rc < 4; rc++) {
+        vec3 d_coarse = cascade_dir(uint(rc), t, b, probe_nrm);
+        vec3 radiance_sum = vec3(0.0);
+        float weight_sum = 0.0;
+        for (int rf = 0; rf < 8; rf++) {
+            vec3 d_fine = cascade_dir(uint(rf), t, b, probe_nrm);
+            float cosang = clamp(dot(d_coarse, d_fine), -1.0, 1.0);
+            float ang = acos(cosang);
+            float w = exp(-ang * ang * inv2sig2); /* angular filter */
+            /* SDF visibility test along the merge segment (light-leak
+             * defense). Zero contribution where geometry blocks. */
+            float vis = visibility_test(probe_pos,
+                                        probe_pos + d_fine * vis_dist);
+            w *= vis;
+            uint idx = probe_id * uint(8) + uint(rf);
+            radiance_sum += vec3(cascade_fine.fine_r[idx],
+                                 cascade_fine.fine_g[idx],
+                                 cascade_fine.fine_b[idx]) * w;
+            weight_sum += w;
+        }
+        vec3 merged = radiance_sum / max(weight_sum, 1e-3);
+        uint out_idx = probe_id * uint(4) + uint(rc);
+        cascade_coarse.coarse_r[out_idx] = merged.r;
+        cascade_coarse.coarse_g[out_idx] = merged.g;
+        cascade_coarse.coarse_b[out_idx] = merged.b;
+        cascade_coarse.coarse_hit_t[out_idx] = 8.0; /* interval continuity */
+    }
+}

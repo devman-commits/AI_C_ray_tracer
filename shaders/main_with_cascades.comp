@@ -1,0 +1,319 @@
+#version 320 es
+/* main_with_cascades.comp — Modified main() that augments the direct
+ * Cook-Torrance shading with a Radiance Cascades final gather.
+ * Replaces the cook_torrance() call in cornell_box.comp with
+ * cook_torrance_direct() + cascade_indirect().
+ *
+ * Local workgroup: 16x16. Dispatched as (W/16, H/16, 1).
+ *
+ * NOTE: probe-id snapping uses the SAME centered layout as the host
+ * probe placement (probe i at (i - grid/2 + 0.5) * spacing), so the
+ * shader looks up the identical probe the CPU placed.
+ */
+precision highp float;
+precision highp int;
+precision highp image2D;
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, rgba8) uniform writeonly image2D u_output_img;
+
+/* Cascade C0 SSBO (the fully-merged, coarsest cascade, 4 rays). */
+layout(std430, binding = 2) readonly buffer CascadeC0 {
+    float c0_r[]; /* RC_PROBE_COUNT * 4 floats */
+    float c0_g[];
+    float c0_b[];
+    float c0_hit_t[];
+} cascade_c0;
+
+/* Probe metadata for cascade lookup. */
+layout(std430, binding = 6) readonly buffer ProbeMetaSSBO {
+    float probe_pos_x[]; float probe_pos_y[]; float probe_pos_z[];
+    float probe_nrm_x[]; float probe_nrm_y[]; float probe_nrm_z[];
+    float probe_valid[];
+} probe_meta;
+
+/* Scene SSBO (same as cornell_box.comp). */
+layout(std430, binding = 1) readonly buffer SceneSpheres {
+    float sphere_cx[];
+    float sphere_cy[];
+    float sphere_cz[];
+    float sphere_r[];
+    uint sphere_material[];
+    uint sphere_count;
+} scene;
+
+uniform vec3 u_cam_pos;
+uniform vec3 u_cam_dir;
+uniform vec3 u_cam_right;
+uniform vec3 u_cam_up;
+uniform float u_fov;
+uniform float u_aspect;
+uniform vec3 u_light_pos;
+uniform vec3 u_light_color;
+uniform float u_light_intensity;
+uniform float u_time;
+uniform int u_max_steps;
+
+const float PI = 3.141592653589793;
+const float EPSILON = 0.0005;
+const float MAX_DIST = 100.0;
+const float AMBIENT = 0.04;
+const float RC_PROBE_SPACING = 0.5;
+
+const uint MAT_STONE = 0u;
+const uint MAT_CHROME = 1u;
+const uint MAT_GLASS = 2u;
+
+/* ── SDF primitives ── */
+float sd_sphere(vec3 p, vec3 c, float r) { return length(p - c) - r; }
+float sd_box(vec3 p, vec3 c, vec3 he) {
+    vec3 q = abs(p - c) - he;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+float sd_cone(vec3 p, vec3 c, float h, float r1, float r2) {
+    vec2 q = vec2(length(p.xz - c.xz), p.y - c.y);
+    vec2 k1 = vec2(r2, h);
+    vec2 k2 = vec2(r2 - r1, 2.0 * h);
+    vec2 ca = vec2(q.x - min(q.x, (q.y < 0.0) ? r1 : r2), abs(q.y) - h);
+    vec2 cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);
+    float s = (cb.x < 0.0 && ca.y < 0.0) ? -1.0 : 1.0;
+    return s * sqrt(min(dot(ca, ca), dot(cb, cb)));
+}
+float sd_cornell_walls(vec3 p) {
+    vec3 he = vec3(4.0, 2.5, 4.0);
+    vec3 q = abs(p) - he;
+    return -(length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0));
+}
+float smin(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+vec2 map_scene(vec3 p) {
+    float walls = sd_cornell_walls(p);
+    uint walls_mat = MAT_STONE;
+    float nearest = walls;
+    uint nearest_mat = walls_mat;
+    float cube = sd_box(p, vec3(-1.5, -1.5, 0.0), vec3(0.7, 0.7, 0.7));
+    if (cube < nearest) { nearest = cube; nearest_mat = MAT_CHROME; }
+    float sphere = sd_sphere(p, vec3(-1.5, -1.5, 0.0), 0.85);
+    float blended = smin(cube, sphere, 0.15);
+    if (blended < nearest) { nearest = blended; nearest_mat = MAT_CHROME; }
+    float cone = sd_cone(p, vec3(1.5, -2.0, 0.0), 1.5, 0.5, 0.0);
+    if (cone < nearest) { nearest = cone; nearest_mat = MAT_GLASS; }
+    return vec2(nearest, float(nearest_mat));
+}
+
+struct Material {
+    vec3 albedo;
+    float roughness;
+    float metallic;
+    float ior;
+};
+Material material_lookup(uint id) {
+    if (id == MAT_STONE) return Material(vec3(0.55, 0.50, 0.45), 0.85, 0.0, 0.0);
+    if (id == MAT_CHROME) return Material(vec3(0.95, 0.93, 0.88), 0.05, 1.0, 0.0);
+    return Material(vec3(0.95, 0.95, 0.95), 0.00, 0.0, 1.45); /* glass */
+}
+
+vec3 calc_normal(vec3 p) {
+    const vec2 k = vec2(1.0, -1.0);
+    return normalize(
+        k.xyy * map_scene(p + k.xyy * EPSILON).x +
+        k.yyx * map_scene(p + k.yyx * EPSILON).x +
+        k.yxy * map_scene(p + k.yxy * EPSILON).x +
+        k.xxx * map_scene(p + k.xxx * EPSILON).x
+    );
+}
+vec2 raymarch(vec3 ro, vec3 rd) {
+    float t = 0.0;
+    for (int i = 0; i < 256; i++) {
+        if (i >= u_max_steps) break;
+        vec3 p = ro + rd * t;
+        vec2 hit = map_scene(p);
+        float d = hit.x;
+        if (d < EPSILON * t) return vec2(t, hit.y);
+        if (t > MAX_DIST) break;
+        t += d;
+    }
+    return vec2(-1.0, 0.0);
+}
+float distribution_ggx(vec3 N, vec3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float NdotH = max(dot(N, H), 0.0);
+    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    denom = PI * denom * denom;
+    return a2 / max(denom, 1e-7);
+}
+float geometry_schlick_ggx(float NdotV, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return NdotV / (NdotV * (1.0 - k) + k);
+}
+float geometry_smith(vec3 N, vec3 V, vec3 L, float roughness) {
+    float NdotV = max(dot(N, V), 0.0);
+    float NdotL = max(dot(N, L), 0.0);
+    return geometry_schlick_ggx(NdotV, roughness) *
+           geometry_schlick_ggx(NdotL, roughness);
+}
+vec3 fresnel_schlick(float cosTheta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+/* Renamed from cook_torrance() in cornell_box.comp. Identical body;
+ * the rename makes the direct-vs-indirect split explicit at the call site. */
+vec3 cook_torrance_direct(Material m, vec3 N, vec3 V, vec3 L) {
+    vec3 H = normalize(V + L);
+    float NdotL = max(dot(N, L), 0.001);
+    float NdotV = max(dot(N, V), 0.001);
+    vec3 F0 = mix(vec3(0.04), m.albedo, m.metallic);
+    float D = distribution_ggx(N, H, m.roughness);
+    float G = geometry_smith(N, V, L, m.roughness);
+    vec3 F = fresnel_schlick(max(dot(H, V), 0.0), F0);
+    vec3 kS = F;
+    vec3 kD = (1.0 - kS) * (1.0 - m.metallic);
+    vec3 specular = (D * G * F) / (4.0 * NdotV * NdotL + 1e-4);
+    vec3 diffuse = m.albedo / PI;
+    return (kD * diffuse + kS * specular) * u_light_intensity * u_light_color * NdotL;
+}
+
+/* ── Radiance Cascades helpers (probe frame) ── */
+void build_basis(vec3 n, out vec3 t, out vec3 b) {
+    if (n.z < -0.999999) {
+        t = vec3(0.0, -1.0, 0.0);
+        b = vec3(-1.0, 0.0, 0.0);
+    } else {
+        float a = 1.0 / (1.0 + n.z);
+        float b_ = -n.y * a;
+        t = vec3(1.0 + n.z * b_ * b_, n.x * b_, n.x * n.y * b_);
+        b = vec3(n.x * b_, 1.0 + n.y * b_ * b_, n.y * n.z * b_);
+    }
+}
+vec3 hemisphere_dir_cos(vec2 s, vec3 t, vec3 b, vec3 n) {
+    float phi = 2.0 * PI * s.x;
+    float cos_theta = sqrt(1.0 - s.y);
+    float sin_theta = sqrt(s.y);
+    return t * (cos(phi) * sin_theta) + b * (sin(phi) * sin_theta) + n * cos_theta;
+}
+vec2 halton2_3(uint index) {
+    float a = 0.0; float b = 0.0;
+    float f1 = 0.5; float f2 = 1.0 / 3.0;
+    uint i = index;
+    while (i > 0u) { a += f1 * float(i & 1u); i >>= 1u; f1 *= 0.5; }
+    i = index;
+    while (i > 0u) { uint m = i % 3u; b += f2 * float(m); i = i / 3u; f2 *= 1.0 / 3.0; }
+    return vec2(a, b);
+}
+vec3 cascade_dir(uint r, vec3 t, vec3 b, vec3 n) {
+    vec2 s = halton2_3(r + 1u);
+    return hemisphere_dir_cos(s, t, b, n);
+}
+
+/* cascade_indirect() — fetches radiance from C0 at surface point p with
+ * normal N, BRDF-weighted. This is the indirect term that replaces the
+ * ambient constant in cornell_box.comp. */
+vec3 cascade_indirect(Material m, vec3 N, vec3 V, vec3 p) {
+    /* Locate the nearest probe by snapping p to the centered probe grid.
+     * Host places probe i at (i - grid/2 + 0.5) * spacing, so the inverse
+     * is round(p / spacing + grid/2 - 0.5). */
+    vec3 g = p / RC_PROBE_SPACING +
+             vec3(7.5, 3.5, 7.5); /* = probe index + fractional */
+    ivec3 grid = ivec3(floor(g + 0.5)); /* round to nearest probe */
+    grid = clamp(grid, ivec3(0), ivec3(15, 7, 15));
+    uint probe_id = uint(grid.x + grid.y * 16 + grid.z * 256);
+    /* If the nearest probe is invalid (inside geometry), fall back to
+     * the ambient constant. */
+    if (probe_meta.probe_valid[probe_id] < 0.5) {
+        return m.albedo * AMBIENT;
+    }
+    /* Build the probe's basis from the PROBE normal (not the surface
+     * normal) so the stored C0 directions are reconstructed exactly as
+     * they were captured. */
+    vec3 pn = vec3(probe_meta.probe_nrm_x[probe_id],
+                   probe_meta.probe_nrm_y[probe_id],
+                   probe_meta.probe_nrm_z[probe_id]);
+    vec3 t, b;
+    build_basis(pn, t, b);
+    vec3 indirect = vec3(0.0);
+    float weight_sum = 0.0;
+    for (int r = 0; r < 4; r++) {
+        uint idx = probe_id * 4u + uint(r);
+        vec3 radiance = vec3(cascade_c0.c0_r[idx],
+                             cascade_c0.c0_g[idx],
+                             cascade_c0.c0_b[idx]);
+        vec3 ray_dir = cascade_dir(uint(r), t, b, pn);
+        float NdotL = max(dot(N, ray_dir), 0.0);
+        /* BRDF-weighted gather: cosine term for diffuse, plus a
+         * Fresnel-boosted specular lobe for metals. */
+        vec3 F0 = mix(vec3(0.04), m.albedo, m.metallic);
+        vec3 F = fresnel_schlick(max(dot(ray_dir, V), 0.0), F0);
+        vec3 weight = (1.0 - F) * (1.0 - m.metallic) * m.albedo / PI
+                    + F * m.metallic;
+        indirect += radiance * weight * NdotL;
+        weight_sum += NdotL;
+    }
+    return indirect / max(weight_sum, 0.001);
+}
+
+vec3 refract_ray(Material m, vec3 I, vec3 N) {
+    float eta = 1.0 / m.ior;
+    vec3 refracted = refract(I, N, eta);
+    if (length(refracted) < 0.001) return reflect(I, N);
+    return refracted;
+}
+vec3 get_ray_dir(vec2 uv) {
+    float fov_scale = tan(u_fov * 0.5);
+    vec3 dir = normalize(
+        u_cam_dir +
+        u_cam_right * uv.x * fov_scale * u_aspect +
+        u_cam_up * uv.y * fov_scale
+    );
+    return dir;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 img_size = imageSize(u_output_img);
+    if (pixel.x >= img_size.x || pixel.y >= img_size.y) return;
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(img_size) * 2.0 - 1.0;
+    uv.y = -uv.y;
+    vec3 ro = u_cam_pos;
+    vec3 rd = get_ray_dir(uv);
+    vec2 hit = raymarch(ro, rd);
+    vec3 out_color;
+    if (hit.x < 0.0) {
+        out_color = vec3(0.02, 0.02, 0.04);
+    } else {
+        vec3 p = ro + rd * hit.x;
+        vec3 N = calc_normal(p);
+        vec3 V = -rd;
+        vec3 L = normalize(u_light_pos - p);
+        Material m = material_lookup(uint(hit.y));
+        if (m.metallic == 0.0 && m.ior > 1.0) {
+            /* Glass: refraction branch (unchanged from cornell_box). */
+            vec3 rdir = refract_ray(m, rd, N);
+            vec3 rorig = p + N * 0.01;
+            vec2 rhit = raymarch(rorig, rdir);
+            if (rhit.x > 0.0) {
+                vec3 rp = rorig + rdir * rhit.x;
+                vec3 rN = calc_normal(rp);
+                vec3 rL = normalize(u_light_pos - rp);
+                Material rmat = material_lookup(uint(rhit.y));
+                /* Refracted ray also gets the cascade indirect term. */
+                vec3 rcolor = cook_torrance_direct(rmat, rN, -rdir, rL)
+                            + cascade_indirect(rmat, rN, -rdir, rp);
+                out_color = rcolor * m.albedo + vec3(AMBIENT);
+            } else {
+                out_color = m.albedo * vec3(0.1, 0.15, 0.2);
+            }
+        } else {
+            /* Stone and chrome: DIRECT + INDIRECT. This is the
+             * one-line integration point. */
+            vec3 direct = cook_torrance_direct(m, N, V, L);
+            vec3 indirect = cascade_indirect(m, N, V, p);
+            out_color = direct + indirect;
+        }
+    }
+    out_color = pow(out_color, vec3(1.0 / 2.2)); /* gamma */
+    imageStore(u_output_img, pixel, vec4(out_color, 1.0));
+}
